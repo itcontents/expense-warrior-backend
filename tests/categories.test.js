@@ -3,6 +3,16 @@ const assert = require('node:assert/strict')
 const http = require('node:http')
 
 const { createApp } = require('../src/app')
+const { autoMapCodeForCategory } = require('../src/categories/categoryRepository')
+
+test('autoMapCodeForCategory_matchesOnlyApprovedExpenseFamilies', () => {
+  assert.equal(autoMapCodeForCategory({ code: 'INTERNET_BUNDLE', parent_code: 'PHONE_INTERNET' }), 'utilities')
+  assert.equal(autoMapCodeForCategory({ code: 'STATIONERY', parent_code: 'OFFICE_SUPPLIES' }), 'consumables')
+  assert.equal(autoMapCodeForCategory({ code: 'MEALS_MEETINGS', parent_code: null }), 'meals_meetings')
+  assert.equal(autoMapCodeForCategory({ code: 'BANK_FEE', parent_code: 'BANK_SERVICE_CHARGES' }), 'bank_service_charges')
+  assert.equal(autoMapCodeForCategory({ code: 'RESALE_INVENTORY', parent_code: 'STOCK_PURCHASING' }), null)
+  assert.equal(autoMapCodeForCategory({ code: 'OTHER', parent_code: null }), null)
+})
 
 async function withServer(app, run) {
   const server = http.createServer(app)

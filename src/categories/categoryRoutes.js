@@ -1,6 +1,11 @@
 const express = require('express')
 const Joi = require('joi')
-const { listActiveCategories, listCategoriesWithAccountingMap, setItcAccountingMap } = require('./categoryRepository')
+const {
+  listActiveCategories,
+  listCategoriesWithAccountingMap,
+  setItcAccountingMap,
+  autoMapItcAccountingCategories,
+} = require('./categoryRepository')
 const { createRequireItcSession } = require('../auth/requireItcSession')
 
 const accountingMapSchema = Joi.object({
@@ -35,6 +40,38 @@ function createCategoryRouter({ pool, identityClient, itcFinanceClient, logger =
       return res.status(200).json({ data: { items, itc_categories: itcCategories } })
     } catch (_error) {
       return res.status(503).json({ error: { code: 'ACCOUNTING_CATEGORIES_UNAVAILABLE', message: 'Accounting categories are temporarily unavailable' } })
+    }
+  })
+
+  router.post('/admin/accounting-category-maps/auto-apply', requireSession, async (req, res) => {
+    if (String(req.actor.role || '').toLowerCase() !== 'admin') {
+      return res.status(403).json({ error: { code: 'FORBIDDEN', message: 'Administrator access is required' } })
+    }
+    let stage = 'itc_catalog_revalidation'
+    try {
+      if (typeof itcFinanceClient?.getExpenseCategories !== 'function') throw new Error('ITC_EXPENSE_CATEGORIES_UNAVAILABLE')
+      const itcCategories = await itcFinanceClient.getExpenseCategories(req.requestId)
+      stage = 'category_auto_mapping'
+      const result = await autoMapItcAccountingCategories(pool, {
+        actorId: req.actor.customerId,
+        itcCategories,
+      })
+      return res.status(200).json({ data: result })
+    } catch (cause) {
+      const code = String(cause?.code || '')
+      const safeErrorCode = /^[0-9A-Z]{5}$/.test(code) || /^[A-Z][A-Z0-9_]{0,63}$/.test(code)
+        ? code
+        : 'UNCLASSIFIED'
+      logger.error(JSON.stringify({
+        event: 'expense_category_accounting_auto_map_failed',
+        request_id: req.requestId,
+        stage: cause?.accountingMapStage || stage,
+        error_code: safeErrorCode,
+      }))
+      if (cause?.code === 'ITC_EXPENSE_CATEGORY_NOT_POSTABLE') {
+        return res.status(422).json({ error: { code: cause.code, message: 'One or more approved ITC operating expense categories are unavailable' } })
+      }
+      return res.status(503).json({ error: { code: 'ACCOUNTING_CATEGORY_MAP_UNAVAILABLE', message: 'The accounting category mappings could not be auto-applied' } })
     }
   })
 

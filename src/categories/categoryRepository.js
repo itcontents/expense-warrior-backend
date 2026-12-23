@@ -34,6 +34,83 @@ async function listCategoriesWithAccountingMap(pool) {
   return result.rows
 }
 
+const AUTO_ACCOUNTING_MAPS = Object.freeze({
+  PHONE_INTERNET: 'utilities',
+  OFFICE_SUPPLIES: 'consumables',
+  MEALS_MEETINGS: 'meals_meetings',
+  BANK_SERVICE_CHARGES: 'bank_service_charges',
+})
+
+function autoMapCodeForCategory({ code, parent_code }) {
+  if (code === 'STOCK_PURCHASING' || parent_code === 'STOCK_PURCHASING') return null
+  return AUTO_ACCOUNTING_MAPS[parent_code] || AUTO_ACCOUNTING_MAPS[code] || null
+}
+
+async function autoMapItcAccountingCategories(pool, { actorId, itcCategories }) {
+  const availableCodes = new Set(itcCategories.map((category) => category.category_code))
+  const requiredCodes = Object.values(AUTO_ACCOUNTING_MAPS)
+  const missingCode = requiredCodes.find((code) => !availableCodes.has(code))
+  if (missingCode) {
+    const error = new Error('ITC_EXPENSE_CATEGORY_NOT_POSTABLE')
+    error.code = 'ITC_EXPENSE_CATEGORY_NOT_POSTABLE'
+    throw error
+  }
+
+  const client = await pool.connect()
+  const mapped = []
+  const skipped = []
+  try {
+    await client.query('BEGIN')
+    const categories = await client.query(`
+      SELECT category.category_id, category.code, category.parent_category_id,
+             category.itc_expense_category_code, parent.code AS parent_code
+        FROM expense_categories category
+        LEFT JOIN expense_categories parent ON parent.category_id = category.parent_category_id
+       WHERE category.is_active = true
+       ORDER BY category.code, category.category_id
+       FOR UPDATE OF category
+    `)
+
+    for (const category of categories.rows) {
+      const targetCode = autoMapCodeForCategory(category)
+      if (!targetCode) {
+        skipped.push({ category_id: category.category_id, code: category.code, reason: 'NO_APPROVED_AUTO_MAP' })
+        continue
+      }
+      if (category.itc_expense_category_code) {
+        skipped.push({ category_id: category.category_id, code: category.code, reason: 'ALREADY_MAPPED' })
+        continue
+      }
+
+      const updated = await client.query(`
+        UPDATE expense_categories
+           SET itc_expense_category_code = $2,
+               updated_at = transaction_timestamp()
+         WHERE category_id = $1
+         RETURNING category_id, code, parent_category_id, itc_expense_category_code, updated_at
+      `, [category.category_id, targetCode])
+      const row = updated.rows[0]
+      await client.query(`
+        INSERT INTO audit_events (actor_customer_id, action, target_type, target_id, metadata)
+        VALUES ($1, 'expense_category.accounting_map_changed', 'expense_category', $2, $3::jsonb)
+      `, [actorId, category.category_id, JSON.stringify({
+        category_code: category.code,
+        previous_itc_expense_category_code: null,
+        itc_expense_category_code: targetCode,
+        source: 'approved_auto_map_v1',
+      })])
+      mapped.push(row)
+    }
+    await client.query('COMMIT')
+    return { mapped, skipped }
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {})
+    throw error
+  } finally {
+    client.release()
+  }
+}
+
 async function setItcAccountingMap(pool, { actorId, categoryId, itcExpenseCategoryCode }) {
   let client
   let stage = 'category_db_connect'
@@ -96,4 +173,10 @@ async function setItcAccountingMap(pool, { actorId, categoryId, itcExpenseCatego
   }
 }
 
-module.exports = { listActiveCategories, listCategoriesWithAccountingMap, setItcAccountingMap }
+module.exports = {
+  listActiveCategories,
+  listCategoriesWithAccountingMap,
+  setItcAccountingMap,
+  autoMapCodeForCategory,
+  autoMapItcAccountingCategories,
+}
